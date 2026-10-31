@@ -133,6 +133,16 @@ fn adj_mul_sym_add(a: &[C], b: &[C], w: Option<&[f64]>, n: usize, p: usize, out:
     }
 }
 
+/// out (p x p) += X with X = A^+ diag(w) B summed on its own first, as
+/// `adj_mul_sym_add` sums its X.
+fn adj_mul_term_add(a: &[C], b: &[C], w: Option<&[f64]>, n: usize, p: usize, out: &mut [C]) {
+    let mut x = vec![ZERO; p * p];
+    adj_mul_add(a, b, w, n, p, &mut x);
+    for (o, v) in out.iter_mut().zip(&x) {
+        *o += *v;
+    }
+}
+
 /// out (p x p) += X[rows, :] for X (n x p) row major -- Omega_0^+ X.
 fn gather_add(x: &[C], rows: &[usize], p: usize, out: &mut [C]) {
     for (i, &r) in rows.iter().enumerate() {
@@ -303,8 +313,8 @@ fn bloch_parts(e0: &[f64], v: &[Csr], p_idx: &[usize], order: usize)
                 adj_mul_sym_add(&om[i], &om[j], None, n, p, &mut sk);
                 adj_mul_sym_add(&om[i], &om[j], Some(e0), n, p, &mut mk);
             } else if i == j {
-                adj_mul_add(&om[i], &om[j], None, n, p, &mut sk);
-                adj_mul_add(&om[i], &om[j], Some(e0), n, p, &mut mk);
+                adj_mul_term_add(&om[i], &om[j], None, n, p, &mut sk);
+                adj_mul_term_add(&om[i], &om[j], Some(e0), n, p, &mut mk);
             }
         }
         for l in 1..=k.min(jmax) {
@@ -313,7 +323,7 @@ fn bloch_parts(e0: &[f64], v: &[Csr], p_idx: &[usize], order: usize)
                 if i == 0 {
                     gather_add(w, p_idx, p, &mut mk);
                 } else {
-                    adj_mul_add(&om[i], w, None, n, p, &mut mk);
+                    adj_mul_term_add(&om[i], w, None, n, p, &mut mk);
                 }
             }
         }
