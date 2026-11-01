@@ -77,6 +77,27 @@ def test_block_effective_series_matches_numpy(case):
         assert _close(got[k], ref[k]), k
 
 
+@pytest.mark.parametrize("N,jmax,P", [(64 * 11 + 23, 3, [0, 1, 2]), (64 * 9, 1, [0]),
+                                      (64 * 7 + 1, 2, [0, 2, 3, 5])])
+def test_block_effective_series_many_row_blocks(N, jmax, P):
+    """The kernel tiles its Omega recursion and its S_k / M_k sums over 64-row
+    blocks (2026-11-01); the cases above have at most 16 rows, one block. Here
+    several blocks, a ragged last block, a series of V and p = 1."""
+    sp = pytest.importorskip("scipy.sparse")
+    rng = np.random.default_rng(N)
+    order = 7
+    E0 = np.concatenate([np.linspace(0.0, 0.1, 6), 2 + 3 * rng.random(N - 6)])
+    V = []
+    for _ in range(jmax):
+        A = sp.random(N, N, density=0.02, random_state=rng, dtype=np.complex128,
+                      data_rvs=lambda k: rng.standard_normal(k) + 1j * rng.standard_normal(k))
+        V.append(sp.csr_matrix(0.05 * (A + A.conj().T)))
+    ref = ds.block_effective_series(E0, V, P, order)
+    got = rsmagcalc.block_effective_series(E0, V, P, order)
+    for k in range(order + 1):
+        assert _close(got[k], ref[k]), k
+
+
 def test_degenerate_model_space_raises_like_numpy():
     E0 = np.array([0.0, 1.0, 1.0, 2.0])
     V = [np.ones((4, 4))]

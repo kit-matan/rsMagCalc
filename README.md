@@ -197,6 +197,16 @@ multi-order and sparse PT problems, and on the alternating chain's, Rb2Cu3SnF12'
 and random nloc = 3 clusters, with and without sectors (`pyMagCalc/GAP_STATUS.md`,
 "Rust kernels K7").
 
+At order 9 the PT is memory-bandwidth bound: on a 2 × 64-core node its throughput is
+flat from 48 to 120 threads, and one socket gives half (2026-11-01). Since then the Ω
+recursion runs over 64-row tiles after each sparse V·Ω pass, and S_k and M_k are summed
+for every k in one pass over 64-row blocks, so each n × p array is read once where it
+used to be read about `order` times. By count, about 2.3× fewer bytes per cluster; on an
+M1 Pro, which is barely bandwidth-limited, 8–18 % faster. The results are byte for byte
+those of the term-by-term kernel, after one re-association made first (each Gram term
+summed on its own, 6.8e-14 relative). The sparse V·Ω gather is now about half of what is
+left (`pyMagCalc/GAP_STATUS.md`, "K7's memory traffic").
+
 Since 2026-10-31 the one-particle block that shares its sector with the vacuum (the
 T0 states under out-of-plane DM, or every one-particle state without sectors) is no
 longer the des Cloizeaux H_eff. That H_eff is not cluster additive once the dressed

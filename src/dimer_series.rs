@@ -26,6 +26,20 @@
 //!     on the full product space and then sliced -- the same entries, since the
 //!     slice keeps exactly the pairs whose both ends lie in the sector.
 //!
+//! Memory traffic (2026-11-01). At order 9 the clusters are memory-bandwidth
+//! bound on a 128-core node (LANTA: throughput flat from 48 to 120 threads, half
+//! on one socket, worse interleaved), so the kernel reads each n x p array as few
+//! times as it can, without changing a bit of the result:
+//!   * the Omega recursion runs over 64-row tiles after the sparse V Omega pass,
+//!     so y is read and written once per order instead of 2 k + 4 times;
+//!   * S_k and M_k are summed in one pass over 64-row blocks for every k at once
+//!     (`gram_series`), each array read once instead of about order times, and
+//!     the S and M terms of a pair share it.
+//! Each Gram-type term sums its block partials into its own accumulator, added
+//! into S_k / M_k in the term-by-term order; with that one re-association (6.8e-14
+//! relative against the earlier running sums) the tiled kernel is byte for byte
+//! the term-by-term one.
+//!
 //! Conventions shared with the Python side, never re-derived here:
 //!   * product-space index = sum_d digit_d nloc^d (little-endian digits, node d);
 //!   * a link's pair operator is (nloc^2 x nloc^2) on the index sa*nloc + sb with
@@ -62,19 +76,18 @@ pub(crate) struct Csr {
 }
 
 impl Csr {
-    /// out = A x for x, out (n x p) row major. `xnz[c]` false marks an all-zero
+    /// out = (A x)[r, :] for x (n x p) row major. `xnz[c]` false marks an all-zero
     /// row of x (most of Omega_m at low m), whose entries are skipped.
-    fn matmul(&self, x: &[C], xnz: &[bool], p: usize, out: &mut [C]) {
-        for (r, y) in out.chunks_exact_mut(p).enumerate().take(self.n) {
-            y.fill(ZERO);
-            let (a, b) = (self.indptr[r], self.indptr[r + 1]);
-            for (&c, &v) in self.indices[a..b].iter().zip(&self.data[a..b]) {
-                if !xnz[c] {
-                    continue;
-                }
-                for (yb, xb) in y.iter_mut().zip(&x[c * p..c * p + p]) {
-                    *yb += v * *xb;
-                }
+    #[inline]
+    fn matmul_row(&self, r: usize, x: &[C], xnz: &[bool], p: usize, out: &mut [C]) {
+        out.fill(ZERO);
+        let (a, b) = (self.indptr[r], self.indptr[r + 1]);
+        for (&c, &v) in self.indices[a..b].iter().zip(&self.data[a..b]) {
+            if !xnz[c] {
+                continue;
+            }
+            for (yb, xb) in out.iter_mut().zip(&x[c * p..c * p + p]) {
+                *yb += v * *xb;
             }
         }
     }
@@ -85,10 +98,7 @@ fn row_nonzero(x: &[C], p: usize) -> Vec<bool> {
     x.chunks_exact(p).map(|r| r.iter().any(|&z| z != ZERO)).collect()
 }
 
-/// Rows per partial sum in `adj_mul_add`.
-const BLOCK: usize = 64;
-
-/// out (p x p) += A^+ diag(w) B for A, B (n x p) row major; w = None is the identity.
+/// Rows per partial sum of the Gram-type products A^+ diag(w) B (n x p each).
 ///
 /// The sum over the n rows is blocked: each run of BLOCK rows is summed on its own
 /// and then added in, as NumPy's BLAS does. With a single running sum over all n
@@ -96,60 +106,152 @@ const BLOCK: usize = 64;
 /// 1.6e-13 from NumPy, up to five times NumPy's own spread under a relabelling of
 /// the cluster's nodes (3e-14); blocked, 1.3 times. Not a general accuracy claim:
 /// on a synthetic 20000-state problem both lie inside NumPy's spread.
-fn adj_mul_add(a: &[C], b: &[C], w: Option<&[f64]>, n: usize, p: usize, out: &mut [C]) {
-    let mut part = vec![ZERO; p * p];
-    for (blk, (ab, bb)) in a[..n * p].chunks(BLOCK * p).zip(b[..n * p].chunks(BLOCK * p))
-        .enumerate() {
-        part.fill(ZERO);
-        let rows = ab.chunks_exact(p).zip(bb.chunks_exact(p));
-        for (r, (ar, br)) in rows.enumerate() {
-            let wr = w.map_or(1.0, |w| w[blk * BLOCK + r]);
-            for (&ai, o) in ar.iter().zip(part.chunks_exact_mut(p)) {
-                if ai == ZERO {
-                    continue;
-                }
-                let ca = ai.conj() * wr;
-                for (oj, bj) in o.iter_mut().zip(br) {
-                    *oj += ca * *bj;
-                }
+const BLOCK: usize = 64;
+
+/// One Gram-type term of S_k or M_k, X = A^+ diag(w) B with A = Omega_i, summed
+/// over the rows block by block into its own accumulator(s).
+enum Term {
+    /// Omega_i^+ Omega_j for S_k and Omega_i^+ E0 Omega_j for M_k (i + j = k),
+    /// which read the same two columns; `pair` (i < j) adds X + X^+, else X.
+    Gram { k: usize, i: usize, j: usize, pair: bool },
+    /// Omega_i^+ (V_l Omega_m) for M_k, i >= 1.
+    V { i: usize, l: usize, m: usize },
+}
+
+/// out (p x p) += A[rows]^+ diag(w[rows]) B[rows], in the arithmetic of a single
+/// block of the unblocked sum (a zero entry of A contributes nothing).
+#[inline]
+fn block_gram(a: &[C], b: &[C], rows: std::ops::Range<usize>, w: Option<&[f64]>, p: usize,
+              out: &mut [C]) {
+    for r in rows {
+        let (ar, br) = (&a[r * p..(r + 1) * p], &b[r * p..(r + 1) * p]);
+        let wr = w.map_or(1.0, |w| w[r]);
+        for (&ai, o) in ar.iter().zip(out.chunks_exact_mut(p)) {
+            if ai == ZERO {
+                continue;
+            }
+            let ca = ai.conj() * wr;
+            for (oj, bj) in o.iter_mut().zip(br) {
+                *oj += ca * *bj;
             }
         }
-        for (o, x) in out.iter_mut().zip(&part) {
-            *o += *x;
-        }
     }
 }
 
-/// out (p x p) += X + X^+ with X = A^+ diag(w) B: the (i, j) and (j, i) terms of a
-/// Gram-type sum at once, since (Omega_i^+ W Omega_j)^+ = Omega_j^+ W Omega_i for a
-/// real diagonal W.
-fn adj_mul_sym_add(a: &[C], b: &[C], w: Option<&[f64]>, n: usize, p: usize, out: &mut [C]) {
-    let mut x = vec![ZERO; p * p];
-    adj_mul_add(a, b, w, n, p, &mut x);
-    for i in 0..p {
-        for j in 0..p {
-            out[i * p + j] += x[i * p + j] + x[j * p + i].conj();
+/// S_k = (Omega^+ Omega)_k and M_k = (Omega^+ H Omega)_k for k = 0..order, in ONE
+/// pass over the rows.
+///
+/// Every Gram-type term reads two n x p arrays, and there are O(order^2) of them,
+/// against 2 order + 1 arrays: summed term by term, each array was streamed from
+/// memory about order times, which made the order-9 clusters memory-bandwidth
+/// bound (LANTA, 2026-11-01: throughput flat from 48 to 120 threads, half the
+/// speed on one socket). Here the outer loop runs over BLOCK-row blocks and every
+/// term takes its block while the block's rows are in cache.
+///
+/// The numbers are those of summing term by term: each term's block partials go
+/// into its own accumulator in block order, and the accumulators are added into
+/// S_k and M_k in the order the term-by-term loop added them.
+fn gram_series(om: &[Vec<C>], om_nz: &[Vec<bool>], vom: &[Vec<Vec<C>>], e0: &[f64],
+               p_idx: &[usize], eps: &[f64], order: usize) -> (Series, Series) {
+    let n = e0.len();
+    let p = p_idx.len();
+    let pp = p * p;
+    let jmax = vom.len();
+    let mut terms: Vec<Term> = Vec::new();
+    for k in 0..=order {
+        for i in 1..k {
+            let j = k - i;
+            if i <= j {
+                terms.push(Term::Gram { k, i, j, pair: i < j });
+            }
+        }
+        for l in 1..=k.min(jmax) {
+            for i in 1..=(k - l) {
+                terms.push(Term::V { i, l, m: k - l - i });
+            }
         }
     }
-}
-
-/// out (p x p) += X with X = A^+ diag(w) B summed on its own first, as
-/// `adj_mul_sym_add` sums its X.
-fn adj_mul_term_add(a: &[C], b: &[C], w: Option<&[f64]>, n: usize, p: usize, out: &mut [C]) {
-    let mut x = vec![ZERO; p * p];
-    adj_mul_add(a, b, w, n, p, &mut x);
-    for (o, v) in out.iter_mut().zip(&x) {
-        *o += *v;
-    }
-}
-
-/// out (p x p) += X[rows, :] for X (n x p) row major -- Omega_0^+ X.
-fn gather_add(x: &[C], rows: &[usize], p: usize, out: &mut [C]) {
-    for (i, &r) in rows.iter().enumerate() {
-        for j in 0..p {
-            out[i * p + j] += x[r * p + j];
+    // a Gram term owns two accumulators (S, M), a V term one
+    let slots: usize = terms.iter().map(|t| if matches!(t, Term::Gram { .. }) { 2 } else { 1 }).sum();
+    let mut acc = vec![ZERO; slots * pp];
+    let mut part_s = vec![ZERO; pp];
+    let mut part_m = vec![ZERO; pp];
+    let add = |dst: &mut [C], src: &[C]| dst.iter_mut().zip(src).for_each(|(d, s)| *d += *s);
+    for r0 in (0..n).step_by(BLOCK) {
+        let rows = r0..(r0 + BLOCK).min(n);
+        let mut slot = 0;
+        for t in &terms {
+            let (i, b): (usize, &[C]) = match *t {
+                Term::Gram { i, j, .. } => (i, &om[j]),
+                Term::V { i, l, m } => (i, &vom[l - 1][m]),
+            };
+            let nslot = if matches!(t, Term::Gram { .. }) { 2 } else { 1 };
+            // a block whose Omega_i rows are all zero adds nothing to any term
+            if rows.clone().any(|r| om_nz[i][r]) {
+                part_s.fill(ZERO);
+                block_gram(&om[i], b, rows.clone(), None, p, &mut part_s);
+                add(&mut acc[slot * pp..(slot + 1) * pp], &part_s);
+                if nslot == 2 {
+                    part_m.fill(ZERO);
+                    block_gram(&om[i], b, rows.clone(), Some(e0), p, &mut part_m);
+                    add(&mut acc[(slot + 1) * pp..(slot + 2) * pp], &part_m);
+                }
+            }
+            slot += nslot;
         }
     }
+
+    let mut s: Series = Vec::with_capacity(order + 1);
+    let mut m: Series = Vec::with_capacity(order + 1);
+    let mut slot = 0;
+    let mut ti = 0;
+    for k in 0..=order {
+        let mut sk = vec![ZERO; pp];
+        let mut mk = vec![ZERO; pp];
+        if k == 0 {
+            for mu in 0..p {
+                sk[mu * p + mu] = ONE;
+                mk[mu * p + mu] = C::new(eps[mu], 0.0);
+            }
+        }
+        while let Some(Term::Gram { k: tk, pair, .. }) = terms.get(ti) {
+            if *tk != k {
+                break;
+            }
+            let (xs, xm) = (&acc[slot * pp..(slot + 1) * pp], &acc[(slot + 1) * pp..(slot + 2) * pp]);
+            for (out, x) in [(&mut sk, xs), (&mut mk, xm)] {
+                if *pair {
+                    for a in 0..p {
+                        for c in 0..p {
+                            out[a * p + c] += x[a * p + c] + x[c * p + a].conj();
+                        }
+                    }
+                } else {
+                    add(out, x);
+                }
+            }
+            slot += 2;
+            ti += 1;
+        }
+        for l in 1..=k.min(jmax) {
+            // Omega_0^+ V_l Omega_{k-l} is a row gather (Omega_0 is the injection)
+            let w = &vom[l - 1][k - l];
+            for (a, &r) in p_idx.iter().enumerate() {
+                for c in 0..p {
+                    mk[a * p + c] += w[r * p + c];
+                }
+            }
+            for _i in 1..=(k - l) {
+                add(&mut mk, &acc[slot * pp..(slot + 1) * pp]);
+                slot += 1;
+                ti += 1;
+            }
+        }
+        s.push(sk);
+        m.push(mk);
+    }
+    debug_assert!(ti == terms.len() && slot == slots);
+    (s, m)
 }
 
 /// a b for p x p row-major matrices.
@@ -254,83 +356,78 @@ fn bloch_parts(e0: &[f64], v: &[Csr], p_idx: &[usize], order: usize)
         b0[mu * p + mu] = C::new(eps[mu], 0.0);
     }
     bl.push(b0);
+    // the model column of each model row
+    let mut col = vec![usize::MAX; n];
+    for (mu, &i) in p_idx.iter().enumerate() {
+        col[i] = mu;
+    }
+    // Omega_k: the sparse products V_j Omega_{k-j} in whole-array passes (3 %
+    // faster on an M1 than interleaved with the tile steps), then, tile by tile
+    // while the tile's y is in cache, y = sum_j V_j Omega_{k-j}, B_k = y on the
+    // model rows, y -= sum_j Omega_j B_{k-j}, Omega_k = y / (eps - E0). y is read
+    // and written once instead of once per step (2 k + 4 passes over n x p before).
+    // Each step is the NumPy recursion's whole-array step restricted to the tile's
+    // rows, so every entry sees the same operations in the same order.
     for k in 1..=order {
-        let mut y = vec![ZERO; np_];
-        for j in 1..=k.min(jmax) {
-            let mut w = vec![ZERO; np_];
-            v[j - 1].matmul(&om[k - j], &om_nz[k - j], p, &mut w);
-            for (yi, wi) in y.iter_mut().zip(&w) {
-                *yi += *wi;
-            }
-            vom[j - 1].push(w);
-        }
+        let js = k.min(jmax);
+        let mut ws: Vec<Vec<C>> = (0..js).map(|_| Vec::with_capacity(np_)).collect();
+        let mut y: Vec<C> = Vec::with_capacity(np_);
+        let mut ynz: Vec<bool> = Vec::with_capacity(n);
         let mut bk = vec![ZERO; p * p];
-        for (mu, &i) in p_idx.iter().enumerate() {
-            bk[mu * p..(mu + 1) * p].copy_from_slice(&y[i * p..(i + 1) * p]);
+        for (j, w) in (1..=js).zip(ws.iter_mut()) {
+            // in place: appending each row through a buffer cost 10 % here
+            w.resize(np_, ZERO);
+            for (r, wrow) in w.chunks_exact_mut(p).enumerate() {
+                v[j - 1].matmul_row(r, &om[k - j], &om_nz[k - j], p, wrow);
+            }
         }
-        bl.push(bk);
-        for j in 1..k {
-            // y -= Omega_j @ B_{k-j}; Omega_j (j >= 1) is zero on the model rows,
-            // whose y the resolvent zeroes anyway
-            let b = &bl[k - j];
-            for ((orow, yr), &nz) in om[j].chunks_exact(p).zip(y.chunks_exact_mut(p))
-                .zip(&om_nz[j]) {
-                if !nz {
-                    continue;
+        for t0 in (0..n).step_by(BLOCK) {
+            let t1 = (t0 + BLOCK).min(n);
+            let span = t0 * p..t1 * p;
+            y.resize(t1 * p, ZERO);
+            let yt = &mut y[span.clone()];
+            for w in &ws {
+                for (yi, wi) in yt.iter_mut().zip(&w[span.clone()]) {
+                    *yi += *wi;
                 }
-                for (&o, brow) in orow.iter().zip(b.chunks_exact(p)) {
-                    if o == ZERO {
+            }
+            for r in t0..t1 {
+                if col[r] != usize::MAX {
+                    bk[col[r] * p..(col[r] + 1) * p].copy_from_slice(&yt[(r - t0) * p..(r - t0 + 1) * p]);
+                }
+            }
+            for j in 1..k {
+                // Omega_j (j >= 1) is zero on the model rows, whose y the
+                // resolvent zeroes anyway
+                let b = &bl[k - j];
+                for (r, yr) in (t0..t1).zip(yt.chunks_exact_mut(p)) {
+                    if !om_nz[j][r] {
                         continue;
                     }
-                    for (yv, bv) in yr.iter_mut().zip(brow) {
-                        *yv -= o * *bv;
+                    for (&o, brow) in om[j][r * p..(r + 1) * p].iter().zip(b.chunks_exact(p)) {
+                        if o == ZERO {
+                            continue;
+                        }
+                        for (yv, bv) in yr.iter_mut().zip(brow) {
+                            *yv -= o * *bv;
+                        }
                     }
                 }
             }
+            for (yi, d) in yt.iter_mut().zip(&inv_den[span]) {
+                *yi *= *d;
+            }
+            ynz.extend(yt.chunks_exact(p).map(|r| r.iter().any(|&z| z != ZERO)));
         }
-        for (yi, d) in y.iter_mut().zip(&inv_den) {
-            *yi *= *d;
+        bl.push(bk);
+        for (vl, w) in vom.iter_mut().zip(ws) {
+            vl.push(w);
         }
-        om_nz.push(row_nonzero(&y, p));
+        om_nz.push(ynz);
         om.push(y);
     }
 
-    // S_k = (Omega^+ Omega)_k ; M_k = (Omega^+ H Omega)_k
-    let mut s: Vec<Vec<C>> = Vec::with_capacity(order + 1);
-    let mut m: Vec<Vec<C>> = Vec::with_capacity(order + 1);
-    for k in 0..=order {
-        let mut sk = vec![ZERO; p * p];
-        let mut mk = vec![ZERO; p * p];
-        if k == 0 {
-            for mu in 0..p {
-                sk[mu * p + mu] = ONE;
-                mk[mu * p + mu] = C::new(eps[mu], 0.0);
-            }
-        }
-        for i in 1..k {
-            let j = k - i;
-            if i < j {
-                adj_mul_sym_add(&om[i], &om[j], None, n, p, &mut sk);
-                adj_mul_sym_add(&om[i], &om[j], Some(e0), n, p, &mut mk);
-            } else if i == j {
-                adj_mul_term_add(&om[i], &om[j], None, n, p, &mut sk);
-                adj_mul_term_add(&om[i], &om[j], Some(e0), n, p, &mut mk);
-            }
-        }
-        for l in 1..=k.min(jmax) {
-            for i in 0..=(k - l) {
-                let w = &vom[l - 1][k - l - i];
-                if i == 0 {
-                    gather_add(w, p_idx, p, &mut mk);
-                } else {
-                    adj_mul_term_add(&om[i], w, None, n, p, &mut mk);
-                }
-            }
-        }
-        s.push(sk);
-        m.push(mk);
-    }
-
+    let (s, m) = gram_series(&om, &om_nz, &vom, e0, p_idx, &eps, order);
     Ok((om, s, m))
 }
 
