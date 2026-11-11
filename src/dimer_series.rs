@@ -67,6 +67,14 @@ type C = Complex64;
 const ZERO: C = C { re: 0.0, im: 0.0 };
 const ONE: C = C { re: 1.0, im: 0.0 };
 
+/// The version of the PT's rounding, bumped whenever a cluster's numbers can change in
+/// the last bits. pyMagCalc's series checkpoint fingerprints it (`build_info()`'s
+/// `k7_arithmetic`), so a run resumed under a build that rounds differently is refused
+/// instead of mixing weights rounded two ways. 1: up to 3f16142, the Gram terms' block
+/// partials added into running sums; 2: f801010, each term summed on its own first
+/// (10b6e4d's tiling is byte for byte the same).
+pub const ARITHMETIC: u32 = 2;
+
 /// A square sparse matrix in CSR form, each row sorted by column.
 pub(crate) struct Csr {
     n: usize,

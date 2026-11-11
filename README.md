@@ -204,7 +204,10 @@ for every k in one pass over 64-row blocks, so each n × p array is read once wh
 used to be read about `order` times. By count, about 2.3× fewer bytes per cluster; on an
 M1 Pro, which is barely bandwidth-limited, 8–18 % faster. Measured on a LANTA node (2 ×
 EPYC 7713, 720 order-9 clusters): 1.20× at 8 threads and 1.55–1.7× wherever bandwidth
-limits, peak throughput 11.6 → 18.7 clusters/s, now at 96 threads. The results are byte for byte
+limits, peak throughput 11.6 → 18.7 clusters/s, now at 96 threads. `build_info()` reports
+`k7_arithmetic`, the version of the PT's rounding (2 since `f801010`), which pyMagCalc's
+series checkpoint fingerprints, so a run is never resumed under a build that rounds
+differently; bump `dimer_series::ARITHMETIC` with any change that moves a bit. The results are byte for byte
 those of the term-by-term kernel, after one re-association made first (each Gram term
 summed on its own, 6.8e-14 relative). The sparse V·Ω gather is now about half of what is
 left (`pyMagCalc/GAP_STATUS.md`, "K7's memory traffic").

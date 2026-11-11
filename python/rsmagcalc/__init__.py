@@ -30,7 +30,8 @@ backend = "pyo3" if _core is not None else None
 
 
 def build_info() -> dict:
-    """Version, git head, target and profile of the compiled core.
+    """Version, git head, target and profile of the compiled core, and since
+    2026-11-11 `k7_arithmetic`, the version of the dimer-series PT's rounding.
 
     Reads only what the build baked in (no subprocess, no filesystem): this is
     called on the startup path of every `magcalc run` that asks for the kernels.

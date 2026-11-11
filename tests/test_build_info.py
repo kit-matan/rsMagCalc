@@ -19,6 +19,9 @@ def test_build_info_names_the_build():
     assert info["version"] == rsmagcalc.__version__
     assert info["profile"] in ("release", "debug")
     assert info["target"]  # the Rust target triple, set by build.rs
+    # the dimer-series PT's rounding version, which pyMagCalc's series checkpoint
+    # fingerprints (OPEN_WORK item 13); 2 since f801010
+    assert isinstance(info["k7_arithmetic"], int) and info["k7_arithmetic"] >= 2
 
 
 def test_describe_is_one_line_for_the_run_log():
