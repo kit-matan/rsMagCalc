@@ -67,6 +67,14 @@ type C = Complex64;
 const ZERO: C = C { re: 0.0, im: 0.0 };
 const ONE: C = C { re: 1.0, im: 0.0 };
 
+/// The version of the PT's rounding: bumped whenever a cluster's numbers can change
+/// in the last bits, so that pyMagCalc's series checkpoint (`build_info()`'s
+/// `k7_arithmetic`, part of its fingerprint) refuses to resume a run with weights
+/// rounded another way. 1: up to rsMagCalc 3f16142, Gram terms added block by block
+/// into running sums; 2: f801010, each term summed on its own (10b6e4d's tiling is
+/// byte for byte the same); 3: the sector states in reverse Cuthill-McKee order.
+pub const ARITHMETIC: u32 = 3;
+
 /// A square sparse matrix in CSR form, each row sorted by column.
 pub(crate) struct Csr {
     n: usize,
@@ -91,6 +99,87 @@ impl Csr {
             }
         }
     }
+}
+
+impl Csr {
+    /// P A P^T for `order[new] = old`: row i is old row order[i], its columns renamed
+    /// and re-sorted. The entries are moved, not re-summed.
+    fn permuted(&self, order: &[usize]) -> Csr {
+        let mut inv = vec![0usize; self.n];
+        for (new, &old) in order.iter().enumerate() {
+            inv[old] = new;
+        }
+        let nnz = self.indices.len();
+        let mut indptr = Vec::with_capacity(self.n + 1);
+        indptr.push(0usize);
+        for &old in order {
+            indptr.push(indptr.last().unwrap() + self.indptr[old + 1] - self.indptr[old]);
+        }
+        let mut indices = vec![0usize; nnz];
+        let mut data = vec![ZERO; nnz];
+        let mut key: Vec<(usize, usize)> = Vec::new();
+        for (new, &old) in order.iter().enumerate() {
+            let (a, b) = (self.indptr[old], self.indptr[old + 1]);
+            key.clear();
+            key.extend((a..b).map(|e| (inv[self.indices[e]], e)));
+            key.sort_unstable();
+            for (slot, &(c, e)) in (indptr[new]..).zip(&key) {
+                indices[slot] = c;
+                data[slot] = self.data[e];
+            }
+        }
+        Csr { n: self.n, indptr, indices, data }
+    }
+}
+
+/// Reverse Cuthill-McKee order of a structurally symmetric matrix's graph,
+/// `order[new] = old`: each component breadth first from its lowest-degree state,
+/// neighbours by increasing degree, the whole sequence reversed (scipy's
+/// `reverse_cuthill_mckee`, ties by index).
+///
+/// Why: V Omega gathers rows of Omega at columns whose product-space indices
+/// differ by nloc^d for the cluster's high digits d, tens of MB apart, so with a
+/// few MB of cache per core each product read Omega about nine times over (an LRU
+/// model of order-9 ten-dimer sectors: 9.3 array reads per product at 4 MB, 4.3 at
+/// 32 MB). In this order the coupled states lie within ~16 000 rows of each other:
+/// 4.8 and 1.0. The order changes only which rows share a 64-row block and the
+/// order of a row's entries, i.e. the rounding (`ARITHMETIC` 3).
+///
+/// EXPERIMENTAL, not merged (2026-11-11): on an M1 Pro the PT runs within 2 % of
+/// the identity order, while building the order and permuting V cost about 0.25 s
+/// per order-9 cluster (13 % of one thread). Whether the halved gather pays for
+/// that on a bandwidth-bound node needs a LANTA A/B (pyMagCalc OPEN_WORK item 12).
+fn rcm(a: &Csr) -> Vec<usize> {
+    let n = a.n;
+    let deg: Vec<usize> = (0..n).map(|r| a.indptr[r + 1] - a.indptr[r]).collect();
+    let mut by_deg: Vec<usize> = (0..n).collect();
+    by_deg.sort_by_key(|&i| (deg[i], i));
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut nb: Vec<usize> = Vec::new();
+    for &s in &by_deg {
+        if seen[s] {
+            continue;
+        }
+        seen[s] = true;
+        let mut head = order.len();
+        order.push(s);
+        while head < order.len() {
+            let u = order[head];
+            head += 1;
+            nb.clear();
+            for &c in &a.indices[a.indptr[u]..a.indptr[u + 1]] {
+                if !seen[c] {
+                    seen[c] = true;
+                    nb.push(c);
+                }
+            }
+            nb.sort_by_key(|&c| (deg[c], c));
+            order.extend_from_slice(&nb);
+        }
+    }
+    order.reverse();
+    order
 }
 
 /// Which rows of x (n x p, row major) hold a nonzero.
@@ -733,7 +822,15 @@ impl Cluster {
                     for (i, &g) in sel.iter().enumerate() {
                         pos[g] = i;
                     }
-                    let v = self.sector_v(&sel, &pos);
+                    // the sector's states renumbered in RCM order (see `rcm`)
+                    let v0 = self.sector_v(&sel, &pos);
+                    let order = rcm(&v0);
+                    let v = v0.permuted(&order);
+                    drop(v0);
+                    let sel: Vec<usize> = order.iter().map(|&i| sel[i]).collect();
+                    for (i, &g) in sel.iter().enumerate() {
+                        pos[g] = i;
+                    }
                     let e0s: Vec<f64> = sel.iter().map(|&g| e0[g]).collect();
                     sectors.push((q, pos, e0s, v));
                     sectors.len() - 1

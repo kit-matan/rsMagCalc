@@ -45,6 +45,7 @@ fn build_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("version", env!("CARGO_PKG_VERSION"))?;
     d.set_item("git_head", env!("RSMAGCALC_GIT_HEAD"))?;
     d.set_item("target", env!("RSMAGCALC_TARGET"))?;
+    d.set_item("k7_arithmetic", dimer_series::ARITHMETIC)?;
     d.set_item(
         "profile",
         if cfg!(debug_assertions) { "debug" } else { "release" },
