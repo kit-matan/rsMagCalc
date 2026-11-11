@@ -202,7 +202,9 @@ flat from 48 to 120 threads, and one socket gives half (2026-11-01). Since then 
 recursion runs over 64-row tiles after each sparse V·Ω pass, and S_k and M_k are summed
 for every k in one pass over 64-row blocks, so each n × p array is read once where it
 used to be read about `order` times. By count, about 2.3× fewer bytes per cluster; on an
-M1 Pro, which is barely bandwidth-limited, 8–18 % faster. The results are byte for byte
+M1 Pro, which is barely bandwidth-limited, 8–18 % faster. Measured on a LANTA node (2 ×
+EPYC 7713, 720 order-9 clusters): 1.20× at 8 threads and 1.55–1.7× wherever bandwidth
+limits, peak throughput 11.6 → 18.7 clusters/s, now at 96 threads. The results are byte for byte
 those of the term-by-term kernel, after one re-association made first (each Gram term
 summed on its own, 6.8e-14 relative). The sparse V·Ω gather is now about half of what is
 left (`pyMagCalc/GAP_STATUS.md`, "K7's memory traffic").
